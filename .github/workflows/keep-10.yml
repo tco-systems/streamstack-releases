@@ -1,0 +1,61 @@
+name: Keep 10 StreamStack releases
+on:
+  workflow_dispatch:
+    inputs:
+      delete_old:
+        description: Permanently delete releases outside the retained ten
+        type: boolean
+        default: false
+  schedule:
+    - cron: '23 8 * * *'
+permissions:
+  contents: write
+concurrency: streamstack-release-cleanup
+jobs:
+  cleanup:
+    if: github.repository == 'tco-systems/streamstack-releases' && github.ref_name == github.event.repository.default_branch && (github.event_name == 'workflow_dispatch' || vars.AUTO_PRUNE == 'true')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Preview and record release counts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases?per_page=100" > pages.json
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > latest.json
+          python3 - <<'PY'
+          import json,os
+          pages=json.load(open('pages.json'))
+          latest=json.load(open('latest.json'))['id']
+          items=[r for page in pages for r in page if not r['draft'] and r['published_at']]
+          assert len(items)==len(set(r['id'] for r in items))
+          assert latest in [r['id'] for r in items]
+          items.sort(key=lambda r:(r['id']==latest,r['published_at'],r['id']),reverse=True)
+          def counts(r):
+              return {ext:sum(a['download_count'] for a in r['assets'] if a['name'].lower().endswith(ext)) for ext in ('.exe','.dmg')}
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as out,open('delete.ids','w') as ids:
+              print('### Retention plan (before deletion)\n\nLatest stable release plus nine most recently published others. Includes prereleases. Drafts and tags are untouched.\n',file=out)
+              for i,r in enumerate(items):
+                  assert type(r['id']) is int
+                  action='KEEP' if i<10 else 'DELETE candidate'
+                  print('    ',action,r['tag_name'],r['published_at'],counts(r),file=out)
+                  if i>=10: print(r['id'],file=ids)
+          json.dump([dict(id=r['id'],tag=r['tag_name'],published=r['published_at'],assets=[dict(name=a['name'],downloads=a['download_count']) for a in r['assets']]) for r in items],open('counts.json','w'),indent=2)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: download-counts
+          path: counts.json
+          if-no-files-found: error
+      - name: Delete candidates only when enabled
+        if: (github.event_name == 'workflow_dispatch' && inputs.delete_old) || (github.event_name == 'schedule' && vars.AUTO_PRUNE == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          while read -r id; do
+            [[ "$id" =~ ^[0-9]+$ ]]
+            current=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .id)
+            [[ "$id" != "$current" ]]
+            gh api --method DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+          done < delete.ids
